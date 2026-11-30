@@ -21,6 +21,22 @@ from .idle_metrics import (
     read_monitoring_series,
     resolve_metrics_project_id,
 )
+from .clickhouse import (
+    _CLICKHOUSE_DATABASE_TYPES,
+    _clickhouse_installation_access,
+    _clickhouse_pod_kind,
+    _clickhouse_topology_hints,
+)
+from .clickhouse import _CLICKHOUSE_KEEPER_DATABASE_TYPES
+from .scylla import (
+    _SCYLLA_DATABASE_TYPES,
+    _scylladb_manager_agent_sidecars,
+    _scylladb_pod_kind,
+    _scylladb_resource_access,
+    _scylladb_topology_hints,
+    get_scylladb_slow_queries,
+    recommend_scylladb_data_model,
+)
 
 
 _AUDIT_LOGGER = logging.getLogger("cloud_copilot.dba_agent")
@@ -209,6 +225,7 @@ def find_database_pods(
     db_type: str = "mysql",
     namespace: Optional[str] = None,
     label_selector: Optional[str] = None,
+    installation_name: Optional[str] = None,
 ) -> str:
     """Lists database pods by image, container name, or pod labels.
 
@@ -216,8 +233,17 @@ def find_database_pods(
     app.kubernetes.io/name=mysql or app=mysql.
     """
     db_type = db_type.lower()
-    if db_type not in {"mysql", "mariadb", *_REDIS_DATABASE_TYPES}:
-        return "Unsupported database type. This tool supports mysql, mariadb, redis, and valkey."
+    if db_type not in {
+        "mysql",
+        "mariadb",
+        *_REDIS_DATABASE_TYPES,
+        *_CLICKHOUSE_DATABASE_TYPES,
+        *_SCYLLA_DATABASE_TYPES,
+    }:
+        return (
+            "Unsupported database type. This tool supports mysql, mariadb, redis, valkey, "
+            "clickhouse, clickhouse-keeper, keeper, scylladb, and scylla."
+        )
 
     try:
         v1 = _load_kubernetes_client()
@@ -233,13 +259,28 @@ def find_database_pods(
         return f"Error discovering {db_type} pods: {exc}"
 
     matches = []
+    manager_lines: list[str] = []
+    scylla_namespaces: set[str] = set()
     for pod in pod_list.items:
         labels = pod.metadata.labels or {}
         container_values = []
         for container in pod.spec.containers or []:
             container_values.extend([container.name or "", container.image or ""])
-        haystack = " ".join([pod.metadata.name or "", *labels.keys(), *labels.values(), *container_values])
-        if db_type in haystack.lower():
+        haystack = _pod_identity(pod)
+        scylla_kind = _scylladb_pod_kind(pod) if db_type in _SCYLLA_DATABASE_TYPES else ""
+        if db_type in _CLICKHOUSE_KEEPER_DATABASE_TYPES and "keeper" in haystack:
+            should_match = True
+        elif db_type == "clickhouse" and _clickhouse_pod_kind(pod) == "clickhouse":
+            should_match = True
+        elif db_type in _SCYLLA_DATABASE_TYPES:
+            should_match = scylla_kind == "database"
+            if scylla_kind == "manager":
+                manager_hints = _scylladb_topology_hints(pod)
+                manager_prefix = "scylla-manager-deployment" if "deployment" in manager_hints else "scylla-manager-pod"
+                manager_lines.append(f"{manager_prefix}={pod.metadata.namespace}/{pod.metadata.name}")
+        else:
+            should_match = db_type not in _CLICKHOUSE_DATABASE_TYPES and db_type in haystack
+        if should_match:
             phase = pod.status.phase if pod.status else "Unknown"
             description = f"{pod.metadata.namespace}/{pod.metadata.name} (Status: {phase}"
             if db_type in _REDIS_DATABASE_TYPES:
@@ -253,13 +294,73 @@ def find_database_pods(
                     topology_parts.append(f"role={topology['role']}")
                 if topology_parts:
                     description += f"; {', '.join(topology_parts)}"
+            elif db_type in _CLICKHOUSE_DATABASE_TYPES:
+                topology = _clickhouse_topology_hints(pod)
+                ordered_keys = ["statefulset", "ordinal", "shard", "replica", "keeper_shard", "keeper_replica"]
+                topology_parts = []
+                for key in ordered_keys:
+                    if key in topology:
+                        topology_parts.append(f"{key}={topology[key]}")
+                for key in ("cluster", "keeper_cluster", "app_name", "component", "instance", "part_of"):
+                    if key in topology:
+                        topology_parts.append(f"{key}={topology[key]}")
+                if topology_parts:
+                    description += f"; {', '.join(topology_parts)}"
+            elif db_type in _SCYLLA_DATABASE_TYPES:
+                topology = _scylladb_topology_hints(pod)
+                ordered_keys = [
+                    "statefulset",
+                    "ordinal",
+                    "cluster",
+                    "datacenter",
+                    "rack",
+                    "rack_ordinal",
+                    "app_name",
+                    "component",
+                    "instance",
+                    "part_of",
+                ]
+                topology_parts = [f"{key}={topology[key]}" for key in ordered_keys if key in topology]
+                if topology_parts:
+                    description += f"; {', '.join(topology_parts)}"
+                sidecars = _scylladb_manager_agent_sidecars(pod)
+                if sidecars:
+                    description += f"; manager-agent-sidecar={','.join(sidecars)}"
+                scylla_namespaces.add(pod.metadata.namespace)
             description += ")"
             matches.append(description)
+
+    if db_type in _SCYLLA_DATABASE_TYPES:
+        installation_lines, installation_errors = _scylladb_resource_access(
+            v1,
+            namespace,
+            installation_name,
+            scylla_namespaces,
+        )
+        matches.extend(installation_lines)
+        matches.extend(installation_errors)
+        matches.extend(manager_lines)
+
+    if db_type in _CLICKHOUSE_DATABASE_TYPES:
+        installation_lines, installation_errors = _clickhouse_installation_access(
+            v1,
+            db_type,
+            namespace,
+            installation_name,
+            {item.metadata.namespace for item in pod_list.items},
+        )
+        matches.extend(installation_lines)
+        matches.extend(installation_errors)
 
     if not matches:
         selector = f" and label selector {label_selector!r}" if label_selector else ""
         scope = namespace or "cluster-wide"
-        return f"No {db_type} pods found {scope}{selector}. Try find_database_pods with a label_selector."
+        result = f"No {db_type} pods found {scope}{selector}. Try find_database_pods with a label_selector."
+        if installation_lines or installation_errors:
+            result += "\n" + "\n".join([*installation_lines, *installation_errors])
+        if manager_lines:
+            result += "\n" + "\n".join(manager_lines)
+        return result
 
     return "\n".join(matches)
 
@@ -2567,6 +2668,13 @@ def get_redis_client_report(
     )
 
 
+from .clickhouse import (  # noqa: E402
+    get_clickhouse_parts_report,
+    get_clickhouse_resource_report,
+    get_clickhouse_slow_queries,
+)
+
+
 def _parse_config_get_value(output: str, name: str) -> Optional[str]:
     payload = _parse_redis_response(output)
     wanted = name.lower()
@@ -3631,7 +3739,7 @@ def recommend_mysql_indexes(
     return recommendations
 
 
-def _redis_memory_quantity(value: object) -> Optional[int]:
+def _memory_quantity(value: object) -> Optional[int]:
     """Parse a Kubernetes memory quantity into bytes without relying on a shell."""
     text = str(value or "").strip()
     match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([kmgtp]i?b?)", text, re.IGNORECASE)
@@ -3669,7 +3777,7 @@ def _redis_memory_quantity(value: object) -> Optional[int]:
     return int(number * multiplier)
 
 
-def _redis_container_memory_limit(
+def _container_memory_limit(
     pod: client.V1Pod,
     selected_container: Optional[str] = None,
 ) -> tuple[Optional[int], str]:
@@ -3697,7 +3805,11 @@ def _redis_container_memory_limit(
     label = selected.name or "database"
     if memory_value is None:
         return None, f"absent for container {label}"
-    return _redis_memory_quantity(memory_value), f"{memory_value} on container {label}"
+    return _memory_quantity(memory_value), f"{memory_value} on container {label}"
+
+
+_redis_memory_quantity = _memory_quantity
+_redis_container_memory_limit = _container_memory_limit
 
 
 def _format_redis_bytes(value: Optional[float]) -> str:
@@ -4552,7 +4664,7 @@ def get_redis_remediation_recommendations(
                 include_bigkeys,
                 interval,
             )
-            evidence["pod_memory_limit"] = _redis_container_memory_limit(pod_item, container)
+            evidence["pod_memory_limit"] = _container_memory_limit(pod_item, container)
             recommendations = _redis_remediations_from_evidence(evidence)
             section = [
                 f"### {label} (CLI: {cli})",

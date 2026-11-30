@@ -62,8 +62,8 @@ def _database_profile_pod(
     role: str = "primary",
     pod_name: str | None = None,
 ) -> SimpleNamespace:
-    images = {"mysql": "mysql:8.0", "mariadb": "mariadb:11", "redis": "redis:7", "valkey": "valkey/valkey:8.0"}
-    labels = {"app.kubernetes.io/name": db_type, "team": owner}
+    images = {"mysql": "mysql:8.0", "mariadb": "mariadb:11", "redis": "redis:7", "valkey": "valkey/valkey:8.0", "clickhouse": "clickhouse/clickhouse-server:24.8"}
+    labels = {"app.kubernetes.io/name": db_type, "app.kubernetes.io/instance": db_type, "team": owner}
     if environment:
         labels["environment"] = environment
     if role:
@@ -76,7 +76,7 @@ def _database_profile_pod(
         )
     ]
     if exporter:
-        exporter_image = {"mysql": "prom/mysqld-exporter:v0.15", "mariadb": "prom/mysqld-exporter:v0.15", "redis": "oliver006/redis_exporter:v1.70", "valkey": "valkey-exporter:v1.7"}[db_type]
+        exporter_image = {"mysql": "prom/mysqld-exporter:v0.15", "mariadb": "prom/mysqld-exporter:v0.15", "redis": "oliver006/redis_exporter:v1.70", "valkey": "valkey-exporter:v1.7", "clickhouse": "altinity/metrics-exporter:v0.1"}[db_type]
         containers.append(SimpleNamespace(name="metrics", image=exporter_image))
     return SimpleNamespace(
         metadata=SimpleNamespace(
@@ -105,6 +105,7 @@ class FakeCoreApi:
         self.pods = pods
         self.namespace = namespace
         self.namespace_labels = {"environment": "staging"} if namespace_labels is None else namespace_labels
+        self.claims: list[SimpleNamespace] | None = None
 
     def list_namespaced_pod(self, namespace: str):
         assert namespace == self.namespace
@@ -117,6 +118,8 @@ class FakeCoreApi:
         return SimpleNamespace(metadata=SimpleNamespace(labels=self.namespace_labels))
 
     def list_persistent_volume_claim_for_all_namespaces(self):
+        if self.claims is not None:
+            return SimpleNamespace(items=self.claims)
         claims = []
         for pod in self.pods:
             for volume in getattr(pod.spec, "volumes", None) or []:
@@ -183,10 +186,17 @@ def _profile_series(db_type: str) -> dict[str, list[SimpleNamespace]]:
             "mysql_global_status_threads_running": "gauge",
             "mysql_global_status_threads_connected": "gauge",
         }
-    else:
+    elif db_type in {"redis", "valkey"}:
         aliases = {
             "redis_commands_processed_total": "counter",
             "redis_connected_clients": "gauge",
+        }
+    else:
+        aliases = {
+            "ClickHouseProfileEvents_Query": "counter",
+            "ClickHouseMetrics_Query": "gauge",
+            "ClickHouseMetrics_Connection": "gauge",
+            "ClickHouseMetrics_Merge": "gauge",
         }
     series: dict[str, list[SimpleNamespace]] = {}
     for metric_name, kind in aliases.items():
@@ -205,6 +215,57 @@ def _profile_series(db_type: str) -> dict[str, list[SimpleNamespace]]:
             points = [_point(_timestamp(1, hour), 0.01 if metric_name.endswith("running") else 2) for hour in range(4)]
             points.extend(_point(_timestamp(2, hour), 0.01 if metric_name.endswith("running") else 2) for hour in range(4))
         series[metric_type] = [_series("database", f"{db_type}-0", points=points)]
+    return series
+
+
+def _clickhouse_series_for_pods(pod_names: list[str], busy_pods: set[str] | None = None) -> dict[str, list[SimpleNamespace]]:
+    aliases = {
+        "ClickHouseProfileEvents_Query": "counter",
+        "ClickHouseMetrics_Query": "gauge",
+        "ClickHouseMetrics_Connection": "gauge",
+        "ClickHouseMetrics_Merge": "gauge",
+    }
+    busy_pods = busy_pods or set()
+    series: dict[str, list[SimpleNamespace]] = {}
+    for metric_name, kind in aliases.items():
+        metric_type = f"prometheus.googleapis.com/{metric_name}/{kind}"
+        samples = []
+        for pod_name in pod_names:
+            points = []
+            busy = pod_name in busy_pods
+            for day in (1, 2):
+                for hour in range(4):
+                    if kind == "counter":
+                        points.extend(
+                            [
+                                _point(_timestamp(day, hour), 0.0),
+                                _point(_timestamp(day, hour, 30), 0.0 if not busy else 3600.0),
+                            ]
+                        )
+                    else:
+                        points.append(_point(_timestamp(day, hour), 2))
+            samples.append(_series("database", pod_name, points=points))
+        series[metric_type] = samples
+    return series
+
+
+def _clickhouse_ingest_series(pod_name: str) -> dict[str, list[SimpleNamespace]]:
+    aliases = {
+        "ClickHouseProfileEvents_InsertedRows": "counter",
+        "ClickHouseMetrics_Query": "gauge",
+        "ClickHouseMetrics_Connection": "gauge",
+        "ClickHouseMetrics_Merge": "gauge",
+    }
+    series: dict[str, list[SimpleNamespace]] = {}
+    for metric_name, kind in aliases.items():
+        points = []
+        for day in (1, 2):
+            for hour in range(4):
+                if kind == "counter":
+                    points.extend([_point(_timestamp(day, hour), 0.0), _point(_timestamp(day, hour, 30), 3600.0)])
+                else:
+                    points.append(_point(_timestamp(day, hour), 2))
+        series[f"prometheus.googleapis.com/{metric_name}/{kind}"] = [_series("database", pod_name, points=points)]
     return series
 
 
@@ -865,3 +926,443 @@ def test_redis_and_empty_evidence_envelopes_pass_the_cost_contract(monkeypatch) 
     assert validated["data"]["workloads"][0]["metrics"]["mean_active_threads"] is None
     raw, _ = _run_assessment(monkeypatch, "valkey", exporter=False, series={})
     assert db_cost_tools.parse_idle_assessment(raw)["data"]["workloads"][0]["metrics"]["p95_work_per_second"] is None
+
+
+def _keeper_pod() -> SimpleNamespace:
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="clickhouse-keeper-0",
+            namespace="database",
+            labels={"app.kubernetes.io/name": "clickhouse-keeper", "app.kubernetes.io/instance": "clickhouse"},
+            annotations={},
+            owner_references=[SimpleNamespace(kind="StatefulSet", name="clickhouse-keeper", controller=True)],
+        ),
+        spec=SimpleNamespace(
+            node_name="gke-pool-1-abc",
+            containers=[SimpleNamespace(name="keeper", image="clickhouse/clickhouse-keeper:24.8")],
+            volumes=[],
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _run_clickhouse_assessment(
+    monkeypatch,
+    pods: list[SimpleNamespace],
+    series: dict[str, list[SimpleNamespace]],
+    *,
+    exec_evidence: dict | None = None,
+) -> tuple[str, dict]:
+    monkeypatch.setattr(idle_metrics, "_load_kubernetes_client", lambda: FakeCoreApi(pods))
+    monkeypatch.setattr(idle_metrics, "load_cloud_monitoring_client", lambda: FakeMonitoringApi({**series, **_gke_series_for_pods([pod.metadata.name for pod in pods])}))
+    monkeypatch.setattr(idle_metrics.client, "BatchV1Api", lambda: FakeBatchApi([]))
+    monkeypatch.setattr(
+        idle_metrics,
+        "_clickhouse_readonly_idle_evidence",
+        lambda namespace, pod: exec_evidence
+        or {
+            "system_backups": {
+                "status": "available",
+                "rows": [{"id": "1", "name": "daily", "status": "Finished", "start_time": "2026-01-02T00:00:00Z"}],
+            },
+            "system_disks": {"status": "unavailable", "reason": "unavailable", "rows": []},
+            "system_clusters": {"status": "unavailable", "reason": "unavailable", "rows": []},
+        },
+    )
+    raw = idle_metrics.collect_database_idle_assessment(
+        "clickhouse", namespace="database", days=2, project_id="example-project", output_mode="json"
+    )
+    return raw, json.loads(raw)
+
+
+def test_clickhouse_profile_supports_native_and_altinity_aliases(monkeypatch) -> None:
+    profile = idle_metrics.DATABASE_PROFILES["clickhouse"]
+    for logical, names in profile.aliases.items():
+        assert profile.kinds[logical] in {"counter", "gauge"}
+        assert names
+    assert any("ClickHouseProfileEvents_Query" in names for names in profile.aliases.values())
+    assert any("chi_clickhouse_event_Query" in names for names in profile.aliases.values())
+    assert any("ClickHouseProfileEvents_InsertedRows" in names for names in profile.aliases.values())
+    assert any("chi_clickhouse_event_inserted_rows" in names for names in profile.aliases.values())
+
+    aliases = {
+        "chi_clickhouse_event_Query": "counter",
+        "chi_clickhouse_metric_query": "gauge",
+        "chi_clickhouse_metric_connection": "gauge",
+        "chi_clickhouse_metric_merge": "gauge",
+    }
+    series = {
+        f"prometheus.googleapis.com/{name}/{kind}": [
+            _series(
+                "database",
+                "clickhouse-0",
+                points=[_point(_timestamp(1, hour), 0.0 if kind == "counter" else 0.01) for hour in range(4)],
+            )
+        ]
+        for name, kind in aliases.items()
+    }
+    _, payload = _run_clickhouse_assessment(monkeypatch, [_database_profile_pod("clickhouse", True)], series)
+    assert set(payload["metadata"]["resolved_metrics"]) == {"work_total", "active_threads", "connected_clients", "merges_running"}
+    assert payload["metadata"]["exporter_recommendation"].startswith("native ClickHouse")
+
+
+def test_clickhouse_busy_replica_makes_the_whole_cluster_active(monkeypatch) -> None:
+    pods = [
+        _database_profile_pod("clickhouse", True, pod_name="clickhouse-0", role="primary"),
+        _database_profile_pod("clickhouse", True, pod_name="clickhouse-1", role="replica"),
+    ]
+    _, payload = _run_clickhouse_assessment(monkeypatch, pods, _clickhouse_series_for_pods(["clickhouse-0", "clickhouse-1"], {"clickhouse-1"}))
+    assert payload["metadata"]["assessment_unit"] == "cluster"
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "active"
+    assert [member["pod"] for member in payload["metadata"]["cluster_members"]] == ["clickhouse-0", "clickhouse-1"]
+    assert db_cost_tools.parse_idle_assessment(json.dumps(payload))["metadata"]["assessment_unit"] == "cluster"
+
+
+def test_clickhouse_insert_only_traffic_is_work(monkeypatch) -> None:
+    pod = _database_profile_pod("clickhouse", True, pod_name="clickhouse-0", role="primary")
+    _, payload = _run_clickhouse_assessment(monkeypatch, [pod], _clickhouse_ingest_series("clickhouse-0"))
+    workload = payload["data"]["workloads"][0]
+    assert workload["metrics"]["p95_work_per_second"] == 2.0
+    assert workload["classification"] == "active"
+    assert payload["metadata"]["ingest_only"] is True
+    assert db_cost_tools.parse_idle_assessment(json.dumps(payload))["metadata"]["ingest_only"] is True
+
+
+def test_clickhouse_keeper_is_a_protected_cluster_member(monkeypatch) -> None:
+    pods = [_database_profile_pod("clickhouse", True, pod_name="clickhouse-0", role="primary"), _keeper_pod()]
+    _, payload = _run_clickhouse_assessment(monkeypatch, pods, _clickhouse_series_for_pods(["clickhouse-0"]))
+    assert [member["pod"] for member in payload["metadata"]["protected_members"]] == ["clickhouse-keeper-0"]
+    assert all(member["role"] == "protected_keeper" for member in payload["metadata"]["protected_members"])
+
+
+def test_clickhouse_backup_and_storage_approval_evidence(monkeypatch) -> None:
+    pod = _database_profile_pod("clickhouse", True, pod_name="clickhouse-0", role="primary")
+    exec_evidence = {
+        "system_backups": {
+            "status": "available",
+            "rows": [{"id": "1", "name": "daily", "status": "Finished", "start_time": "2026-01-02T00:00:00Z"}],
+        },
+        "system_disks": {
+            "status": "available",
+            "rows": [{"name": "s3", "type": "s3", "path": "s3://bucket/path"}],
+        },
+        "system_clusters": {
+            "status": "available",
+            "rows": [{"cluster": "remote", "host_name": "remote-a", "host_address": "10.0.0.1", "is_local": 0}],
+        },
+    }
+    _, payload = _run_clickhouse_assessment(monkeypatch, [pod], _clickhouse_series_for_pods(["clickhouse-0"]), exec_evidence=exec_evidence)
+    cluster_backup = payload["metadata"]["cluster_backup_evidence"]
+    approval_risks = payload["metadata"]["approval_risks"]
+    assert cluster_backup["system_backups"]["rows"][0]["name"] == "daily"
+    assert approval_risks["object_storage_disks"][0]["name"] == "s3"
+    assert approval_risks["cross_cluster_consumers"][0]["host_name"] == "remote-a"
+
+
+def _scylla_node(
+    name: str,
+    *,
+    datacenter: str = "dc1",
+    cluster: str = "prod",
+    with_pvc: bool = False,
+) -> SimpleNamespace:
+    labels = {
+        "app.kubernetes.io/name": "scylla",
+        "app.kubernetes.io/instance": cluster,
+        "scylla/cluster": cluster,
+        "scylla/datacenter": datacenter,
+        "scylla/rack": "rack1",
+        "environment": "staging",
+        "team": "platform-data",
+    }
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name,
+            namespace="scylla",
+            labels=labels,
+            annotations={"cloud-copilot.ai/cost-review": "eligible"},
+            owner_references=[SimpleNamespace(kind="StatefulSet", name=f"{cluster}-{datacenter}", controller=True)],
+        ),
+        spec=SimpleNamespace(
+            node_name=f"gke-{name}",
+            containers=[SimpleNamespace(name="scylla", image="scylladb/scylla:2025.1")],
+            volumes=[
+                SimpleNamespace(name="data", persistent_volume_claim=SimpleNamespace(claim_name=f"{name}-data"))
+            ]
+            if with_pvc
+            else [],
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _scylla_manager_pod() -> SimpleNamespace:
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="scylla-manager-0",
+            namespace="scylla-manager",
+            labels={"app.kubernetes.io/name": "scylla-manager"},
+            annotations={},
+            owner_references=[SimpleNamespace(kind="StatefulSet", name="scylla-manager", controller=True)],
+        ),
+        spec=SimpleNamespace(
+            node_name="gke-manager",
+            containers=[SimpleNamespace(name="scylla-manager", image="scylladb/scylla-manager:3.5")],
+            volumes=[],
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _scylla_series(
+    pod_names: list[str],
+    *,
+    busy: set[str] | None = None,
+    background: set[str] | None = None,
+) -> dict[str, list[SimpleNamespace]]:
+    busy = busy or set()
+    background = background or set()
+    metrics = {
+        "scylla_storage_proxy_coordinator_reads_local_node": "counter",
+        "scylla_storage_proxy_coordinator_writes_local_node": "counter",
+        "scylla_reactor_utilization": "gauge",
+        "scylla_transport_current_connections": "gauge",
+        "scylla_compaction_manager_pending_compactions": "gauge",
+        "scylla_compaction_manager_compactions": "gauge",
+        "scylla_repair_running_node_level": "gauge",
+        "scylla_stream_manager_active_streams": "gauge",
+        "scylla_hints_manager_pending": "gauge",
+        "scylla_alternator_put_item_requests": "counter",
+    }
+    series: dict[str, list[SimpleNamespace]] = {}
+    for metric_name, kind in metrics.items():
+        samples = []
+        for pod_name in pod_names:
+            points = []
+            active = pod_name in busy
+            background_active = pod_name in background
+            for day in (1, 2):
+                for hour in range(4):
+                    if kind == "counter":
+                        points.extend(
+                            [
+                                _point(_timestamp(day, hour), 0.0),
+                                _point(_timestamp(day, hour, 30), 3600.0 if active else 0.0),
+                            ]
+                        )
+                    elif metric_name == "scylla_reactor_utilization":
+                        points.append(_point(_timestamp(day, hour), 0.80 if active else 0.01))
+                    elif metric_name in {"scylla_repair_running_node_level", "scylla_stream_manager_active_streams", "scylla_hints_manager_pending"}:
+                        points.append(_point(_timestamp(day, hour), 1.0 if background_active else 0.0))
+                    elif metric_name == "scylla_compaction_manager_pending_compactions":
+                        points.append(_point(_timestamp(day, hour), 21.0 if background_active else 0.0))
+                    elif metric_name == "scylla_transport_current_connections":
+                        points.append(_point(_timestamp(day, hour), 2.0))
+                    else:
+                        points.extend(
+                            [
+                                _point(_timestamp(day, hour), 0.0),
+                                _point(_timestamp(day, hour, 30), 0.0),
+                            ]
+                        )
+            samples.append(_series("scylla", pod_name, container="scylla", points=points))
+        series[f"prometheus.googleapis.com/{metric_name}/{kind}"] = samples
+    return series
+
+
+def _run_scylla_assessment(
+    monkeypatch,
+    pods: list[SimpleNamespace],
+    series: dict[str, list[SimpleNamespace]],
+    *,
+    backup: SimpleNamespace | None = None,
+    claims: list[SimpleNamespace] | None = None,
+) -> tuple[str, dict]:
+    core = FakeCoreApi(pods, namespace="scylla")
+    monitoring = FakeMonitoringApi(
+        {**series, **_gke_series_for_pods([pod.metadata.name for pod in pods if pod.metadata.name != "scylla-manager-0"])}
+    )
+    if claims is not None:
+        core.claims = claims
+    monkeypatch.setattr(idle_metrics, "_load_kubernetes_client", lambda: core)
+    monkeypatch.setattr(idle_metrics, "load_cloud_monitoring_client", lambda: monitoring)
+    monkeypatch.setattr(idle_metrics.client, "BatchV1Api", lambda: FakeBatchApi([] if backup is None else [backup]))
+    raw = idle_metrics.collect_database_idle_assessment(
+        "scylladb", namespace="scylla", days=2, project_id="example-project", output_mode="json"
+    )
+    return raw, json.loads(raw)
+
+
+def test_scylladb_profile_resolves_native_and_gmp_aliases() -> None:
+    profile = idle_metrics.DATABASE_PROFILES["scylladb"]
+    assert profile.kinds == idle_metrics.SCYLLA_IDLE_METRIC_KINDS
+    assert "scylla_storage_proxy_coordinator_reads_local_node" in profile.aliases["read_requests_total"]
+    assert "scylla_storage_proxy_coordinator_write_requests" in profile.aliases["write_requests_total"]
+    assert "scylla_transport_batch_requests" in profile.aliases["cql_batch_requests_total"]
+    assert "scylla_alternator_put_item_requests" in profile.aliases["alternator_requests_total"]
+    assert profile.kinds["reactor_utilization"] == "gauge"
+    assert profile.kinds["pending_compactions"] == "gauge"
+
+
+def test_scylladb_requires_every_cluster_member_and_uses_reactor_cpu(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1", datacenter="dc2")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    raw, payload = _run_scylla_assessment(monkeypatch, pods, _scylla_series(["scylla-0", "scylla-1"]), backup=backup)
+    workload = payload["data"]["workloads"][0]
+    assert workload["db_type"] == "scylladb"
+    assert workload["metrics"]["p95_work_per_second"] == 0
+    assert workload["metrics"]["p95_cpu_fraction"] == 0.01
+    assert workload["scylla"]["p95_reactor_utilization"] == 0.01
+    assert workload["metrics"]["p95_cpu_fraction"] != workload["kubernetes_metrics"]["p95_memory_fraction"]
+    assert payload["metadata"]["assessment_unit"] == "cluster"
+    assert payload["metadata"]["cluster_id"] == "scylla:prod"
+    assert [item["pod"] for item in payload["metadata"]["cluster_members"]] == ["scylla-0", "scylla-1"]
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "candidate"
+    assert len(payload["metadata"]["datacenter_assessments"]) == 2
+    assert payload["metadata"]["cpu_evidence_metric"] == "reactor_utilization"
+    assert db_cost_tools.parse_idle_assessment(raw)["metadata"]["assessment_unit"] == "cluster"
+
+
+def test_scylladb_container_cpu_does_not_override_reactor_evidence(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    series = _scylla_series(["scylla-0", "scylla-1"])
+    cpu = "kubernetes.io/container/cpu/request_utilization"
+    series[cpu] = [
+        SimpleNamespace(
+            metric=SimpleNamespace(labels={"namespace_name": "scylla", "pod_name": "scylla-0", "container_name": "scylla"}),
+            resource=SimpleNamespace(labels={}),
+            points=[_point(_timestamp(day, hour), 0.80) for day in (1, 2) for hour in range(4)],
+        )
+    ]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    raw, payload = _run_scylla_assessment(monkeypatch, pods, series, backup=backup)
+    assert payload["data"]["workloads"][0]["classification"] == "candidate"
+    assert payload["data"]["workloads"][0]["scylla"]["p95_reactor_utilization"] == 0.01
+    assert db_cost_tools.parse_idle_assessment(raw)["data"]["workloads"][0]["metrics"]["p95_cpu_fraction"] == 0.01
+
+
+def test_scylladb_busy_node_makes_cluster_active(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"], busy={"scylla-1"}),
+        backup=backup,
+    )
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "active"
+    assert [item["classification"] for item in payload["metadata"]["cluster_assessment"]["member_classifications"]] == ["candidate", "active"]
+
+
+def test_scylladb_single_node_is_only_a_right_sizing_note(monkeypatch) -> None:
+    pod = _scylla_node("scylla-0")
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(monkeypatch, [pod], _scylla_series(["scylla-0"]), backup=backup)
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "blocked"
+    assert any("single-node" in reason for reason in payload["metadata"]["cluster_assessment"]["classification_reasons"])
+
+
+def test_scylladb_system_keyspace_work_is_excluded(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    series = _scylla_series(["scylla-0", "scylla-1"])
+    read_type = "prometheus.googleapis.com/scylla_storage_proxy_coordinator_reads_local_node/counter"
+    system_samples = _series("scylla", "scylla-0", container="scylla", points=[])
+    system_samples.metric.labels["keyspace"] = "system"
+    system_samples.points = [
+        _point(_timestamp(day, hour), 7200.0 * hour)
+        for day in (1, 2)
+        for hour in range(4)
+    ]
+    series[read_type].append(system_samples)
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(monkeypatch, pods, series, backup=backup)
+    assert payload["data"]["workloads"][0]["metrics"]["p95_work_per_second"] == 0
+
+
+def test_scylladb_exporter_baseline_is_explicit() -> None:
+    start = _timestamp(1, 0)
+    end = _timestamp(1, 4)
+    metrics = {
+        "read_requests_total": {
+            "samples": [idle_metrics.MetricSample(_timestamp(1, 0), 0), idle_metrics.MetricSample(_timestamp(1, 1), 7200)]
+        }
+    }
+    no_baseline = idle_metrics._scylladb_work_evidence(metrics, start, end, 0.0)
+    with_baseline = idle_metrics._scylladb_work_evidence(metrics, start, end, 2.0)
+    assert no_baseline["p95"] == 2.0
+    assert with_baseline["p95"] == 0.0
+
+
+def test_scylladb_background_work_blocks_candidate(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"], background={"scylla-1"}),
+        backup=backup,
+    )
+    workload = payload["data"]["workloads"][1]
+    assert workload["classification"] == "blocked"
+    assert "scylladb_background_work:repair_running" in workload["risks"]
+    assert "scylladb_background_work:active_streams" in workload["risks"]
+    assert "scylladb_background_work:pending_hints" in workload["risks"]
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "blocked"
+
+
+def test_scylladb_manager_and_local_storage_evidence(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0", with_pvc=True), _scylla_node("scylla-1", datacenter="dc2"), _scylla_manager_pod()]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    claims = [
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="scylla-0-data",
+                namespace="scylla",
+                annotations={"volume.kubernetes.io/selected-node": "gke-scylla-0"},
+            ),
+            spec=SimpleNamespace(storage_class_name="local-ssd", resources={"requests": {"storage": "1Ti"}}),
+        )
+    ]
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"]),
+        backup=backup,
+        claims=claims,
+    )
+    assert [item["pod"] for item in payload["metadata"]["protected_members"]] == ["scylla-manager-0"]
+    assert payload["metadata"]["protected_members"][0]["role"] == "protected_scylla_manager"
+    assert payload["data"]["workloads"][0]["storage_kind"] == "local_ssd"
+    approval = payload["metadata"]["approval_risks"]
+    assert approval["local_ssd_nodes"][0]["pod"] == "scylla-0"
+    assert approval["cdc"]["status"] == "unavailable"
+    assert approval["materialized_views"]["status"] == "unavailable"
+    assert approval["cross_datacenter_consumers"]["status"] == "topology_evidence"
